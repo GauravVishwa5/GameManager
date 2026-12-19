@@ -1,52 +1,15 @@
-use crate::models::{store_file_path, GameCategory, GameEntry, HardwareStats, LibraryStore};
+use crate::models::{store_file_path, GameCategory, GameEntry, GameSource, LibraryStore};
 use std::collections::HashSet;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use sysinfo::System;
+use std::time::{SystemTime, UNIX_EPOCH};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const GPU_PREF_SUBKEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
-
-#[repr(C)]
-struct SystemPowerStatus {
-    ac_line_status: u8,
-    battery_flag: u8,
-    battery_life_percent: u8,
-    system_status_flag: u8,
-    battery_life_time: u32,
-    battery_full_life_time: u32,
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetSystemPowerStatus(lpSystemPowerStatus: *mut SystemPowerStatus) -> i32;
-}
-
-pub fn is_ac_online() -> Option<bool> {
-    let mut status = SystemPowerStatus {
-        ac_line_status: 255,
-        battery_flag: 0,
-        battery_life_percent: 255,
-        system_status_flag: 0,
-        battery_life_time: 0,
-        battery_full_life_time: 0,
-    };
-    let ok = unsafe { GetSystemPowerStatus(&mut status) };
-    if ok != 0 {
-        match status.ac_line_status {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        }
-    } else {
-        None
-    }
-}
 
 pub fn load_store() -> LibraryStore {
     let path = store_file_path();
@@ -87,72 +50,6 @@ pub fn set_nvidia_forced(exe_path: &str) -> Result<(), String> {
         .map_err(|e| format!("Registry write failed: {e}"))
 }
 
-pub fn poll_hardware_stats(sys: &mut System) -> HardwareStats {
-    sys.refresh_memory();
-    sys.refresh_cpu_usage();
-
-    let mut stats = HardwareStats {
-        ram_free_gb: sys.available_memory() as f32 / 1_073_741_824.0,
-        ram_total_gb: sys.total_memory() as f32 / 1_073_741_824.0,
-        cpu_usage_pct: sys.global_cpu_usage(),
-        power_online: is_ac_online(),
-        ..Default::default()
-    };
-
-    // Single fast nvidia-smi query (no console window flash)
-    if let Ok(out) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,temperature.gpu,power.draw,clocks.gr,memory.used,memory.total,utilization.gpu,clocks_event_reasons.sw_power_cap,clocks_event_reasons.sw_thermal_slowdown",
-            "--format=csv,noheader,nounits",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        if out.status.success() {
-            let line = String::from_utf8_lossy(&out.stdout);
-            if let Some(first) = line.lines().next() {
-                let cols: Vec<&str> = first.split(',').map(|s| s.trim()).collect();
-                if cols.len() >= 9 {
-                    stats.gpu_name = cols[0].to_string();
-                    stats.gpu_temp_c = cols[1].parse().ok();
-                    stats.gpu_power_w = cols[2].parse().ok();
-                    stats.gpu_clock_mhz = cols[3].parse().ok();
-                    stats.gpu_mem_used_mb = cols[4].parse().ok();
-                    stats.gpu_mem_total_mb = cols[5].parse().ok();
-                    stats.gpu_util_pct = cols[6].parse().ok();
-                    stats.sw_power_cap = cols[7].eq_ignore_ascii_case("Active");
-                    stats.sw_thermal_slowdown = cols[8].eq_ignore_ascii_case("Active");
-                }
-            }
-        }
-    }
-
-    // Query Current Power Limit via nvidia-smi -q -d POWER (detects 5.00 W EC lock)
-    if let Ok(out) = Command::new("nvidia-smi")
-        .args(["-q", "-d", "POWER"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("Current Power Limit") {
-                    if let Some(val) = rest.split(':').nth(1) {
-                        let num = val.trim().trim_end_matches('W').trim();
-                        if let Ok(w) = num.parse::<f32>() {
-                            stats.gpu_power_limit_w = Some(w);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    stats
-}
-
 pub fn scan_known_games(scan_dirs: &[String], existing: &[GameEntry]) -> Vec<GameEntry> {
     let mut result = existing.to_vec();
     let mut seen_exes: HashSet<String> = result
@@ -179,11 +76,15 @@ pub fn scan_known_games(scan_dirs: &[String], existing: &[GameEntry]) -> Vec<Gam
                     .collect::<String>(),
                 result.len() + 1
             );
+            let source = match category {
+                GameCategory::Roblox => GameSource::Roblox,
+                _ => GameSource::Scan,
+            };
             result.push(GameEntry {
                 id,
                 name: name.to_string(),
                 exe_path: exe,
-                working_dir: work_dir,
+                working_dir: work_dir.clone(),
                 args: String::new(),
                 category,
                 config_path: config.filter(|c| Path::new(c).exists()),
@@ -192,6 +93,11 @@ pub fn scan_known_games(scan_dirs: &[String], existing: &[GameEntry]) -> Vec<Gam
                 playtime_seconds: 0,
                 last_played_ts: None,
                 launch_count: 0,
+                is_favorite: false,
+                collections: Vec::new(),
+                source,
+                install_dir: Some(work_dir),
+                store_app_id: None,
             });
         }
     };
@@ -244,7 +150,7 @@ pub fn scan_known_games(scan_dirs: &[String], existing: &[GameEntry]) -> Vec<Gam
                     candidates.push((mtime, exe));
                 }
             }
-            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
             if let Some((_, exe)) = candidates.first() {
                 let dir = exe
                     .parent()
@@ -364,68 +270,6 @@ pub fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-pub fn launch_and_track(
-    game: GameEntry,
-    auto_force_nvidia: bool,
-    tx_done: std::sync::mpsc::Sender<(String, u64)>,
-) -> Result<(), String> {
-    if auto_force_nvidia {
-        let _ = set_nvidia_forced(&game.exe_path);
-        // If launching RDR2 via Launcher.exe, also ensure RDR2.exe is forced
-        if let Some(watch) = &game.watch_process_name {
-            let sibling = Path::new(&game.working_dir).join(watch);
-            if sibling.is_file() {
-                let _ = set_nvidia_forced(&sibling.to_string_lossy());
-            }
-        }
-    }
-
-    let mut cmd = Command::new(&game.exe_path);
-    cmd.current_dir(&game.working_dir);
-    if !game.args.trim().is_empty() {
-        cmd.args(game.args.split_whitespace());
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Could not start {}: {e}", game.name))?;
-    let spawned_pid = child.id();
-
-    std::thread::spawn(move || {
-        let started = Instant::now();
-        let watch_name = game
-            .watch_process_name
-            .clone()
-            .or_else(|| {
-                Path::new(&game.exe_path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-            })
-            .unwrap_or_default()
-            .to_lowercase();
-
-        // Give launcher a few seconds to spawn child game process (e.g., RDR2.exe or bb-probe.exe)
-        std::thread::sleep(Duration::from_secs(4));
-        let mut sys = System::new();
-        loop {
-            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-            let pid_alive = sys.process(sysinfo::Pid::from_u32(spawned_pid)).is_some();
-            let watch_alive = !watch_name.is_empty()
-                && sys
-                    .processes()
-                    .values()
-                    .any(|p| p.name().to_string_lossy().to_lowercase() == watch_name);
-            if !pid_alive && !watch_alive {
-                break;
-            }
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        let elapsed = started.elapsed().as_secs();
-        let _ = tx_done.send((game.id, elapsed));
-    });
-
-    Ok(())
 }
 
 pub fn open_path(path: &str) {

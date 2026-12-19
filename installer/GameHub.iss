@@ -1,5 +1,5 @@
 #define MyAppName "Game Hub"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "GauravVishwa5"
 #define MyAppURL "https://github.com/GauravVishwa5/GameManager"
 #define MyAppExeName "game_manager.exe"
@@ -29,7 +29,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 RestartApplications=no
-VersionInfoVersion=0.1.0.0
+VersionInfoVersion=0.2.0.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Setup
 VersionInfoProductName={#MyAppName}
@@ -47,7 +47,7 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
-Name: "{group}\{#MyAppName} (Smart Optimizer)"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--optimizer"; IconFilename: "{app}\{#MyAppExeName}"
+Name: "{group}\{#MyAppName} (Performance & Optimizer)"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--optimizer"; IconFilename: "{app}\{#MyAppExeName}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; IconFilename: "{app}\{#MyAppExeName}"
 

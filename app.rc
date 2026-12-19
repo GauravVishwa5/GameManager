@@ -1,8 +1,8 @@
 1 ICON "assets/game_hub.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -14,12 +14,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "GauravVishwa5"
-            VALUE "FileDescription", "Game Hub - Lightweight Game Launcher & Optimizer"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileDescription", "Game Hub - Lightweight Windows Gaming Companion"
+            VALUE "FileVersion", "0.2.0.0"
             VALUE "InternalName", "game_manager.exe"
             VALUE "OriginalFilename", "game_manager.exe"
             VALUE "ProductName", "Game Hub"
-            VALUE "ProductVersion", "0.1.0"
+            VALUE "ProductVersion", "0.2.0"
         END
     END
     BLOCK "VarFileInfo"

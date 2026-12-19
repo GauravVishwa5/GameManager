@@ -1,13 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod config_manager;
+mod crash_monitor;
+mod hardware;
 mod icon_extract;
+mod library;
 mod models;
 mod optimizer;
+mod performance;
+mod statistics;
+mod storage;
 mod system_ops;
 mod ui;
+#[cfg(test)]
+mod tests;
 
 use eframe::egui;
-use ui::GameManagerApp;
+use ui::{GameManagerApp, NavPage};
 
 fn load_app_icon() -> Option<egui::IconData> {
     let bytes = include_bytes!("../assets/game_hub.png");
@@ -22,9 +31,9 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Game Hub — GTX 1650 Launcher")
-        .with_inner_size([1120.0, 740.0])
-        .with_min_inner_size([640.0, 480.0]);
+        .with_title("Game Hub v0.2.0 — Windows Gaming Companion")
+        .with_inner_size([1200.0, 760.0])
+        .with_min_inner_size([720.0, 500.0]);
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -34,14 +43,26 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    let open_optimizer_on_start = std::env::args().any(|a| a == "--optimizer");
+    let args: Vec<String> = std::env::args().collect();
+    let open_optimizer_on_start = args.iter().any(|a| a == "--optimizer");
+    let start_tab = args.iter().find_map(|a| a.strip_prefix("--tab=")).map(|t| match t {
+        "library" => NavPage::Library,
+        "performance" => NavPage::Performance,
+        "statistics" => NavPage::Statistics,
+        "tools" => NavPage::Tools,
+        "settings" => NavPage::Settings,
+        _ => NavPage::Dashboard,
+    });
+
     eframe::run_native(
         "Game Hub",
         options,
         Box::new(move |cc| {
             let mut app = GameManagerApp::new(cc);
             if open_optimizer_on_start {
-                app.open_optimizer(None);
+                app.set_page(NavPage::Performance);
+            } else if let Some(page) = start_tab {
+                app.set_page(page);
             }
             Ok(Box::new(app))
         }),
