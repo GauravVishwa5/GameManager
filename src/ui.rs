@@ -1,5 +1,9 @@
 use crate::icon_extract::extract_best_logo;
 use crate::models::{GameCategory, GameEntry, HardwareStats, LibraryStore};
+use crate::optimizer::{
+    apply_fix, build_antigravity_prompt, run_diagnostics, Finding, FixAction, OptimizerReport,
+    Severity,
+};
 use crate::system_ops::{
     create_desktop_shortcut, format_playtime, is_nvidia_forced, launch_and_track, load_store,
     now_unix_secs, open_file_default, open_path, poll_hardware_stats, save_store, scan_known_games,
@@ -73,6 +77,7 @@ pub struct GameManagerApp {
     status_msg: String,
     status_time: Instant,
     edit_modal: Option<EditModal>,
+    optimizer_report: Option<OptimizerReport>,
     last_gpu_check: Instant,
 }
 
@@ -117,6 +122,7 @@ impl GameManagerApp {
             status_msg: "Ready".to_string(),
             status_time: Instant::now(),
             edit_modal: None,
+            optimizer_report: None,
             last_gpu_check: Instant::now() - Duration::from_secs(60),
         };
         app.refresh_gpu_cache();
@@ -233,6 +239,10 @@ impl GameManagerApp {
         }
     }
 
+    pub fn open_optimizer(&mut self, focus_game_id: Option<&str>) {
+        self.optimizer_report = Some(run_diagnostics(&self.store, &self.stats, focus_game_id));
+    }
+
     fn open_add_dialog(&mut self) {
         if let Some(file) = rfd::FileDialog::new()
             .add_filter("Executable", &["exe"])
@@ -300,8 +310,20 @@ impl GameManagerApp {
 
 impl eframe::App for GameManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut stats_updated = false;
         while let Ok(s) = self.rx_stats.try_recv() {
             self.stats = s;
+            stats_updated = true;
+        }
+        // If optimizer was opened before the first telemetry poll arrived, auto-refresh it once
+        if stats_updated {
+            if let Some(ref rep) = self.optimizer_report {
+                if rep.pc_findings.is_empty() {
+                    let focus = rep.focus_game_id.clone();
+                    self.optimizer_report =
+                        Some(run_diagnostics(&self.store, &self.stats, focus.as_deref()));
+                }
+            }
         }
         while let Ok((id, elapsed)) = self.rx_game_done.try_recv() {
             self.running_ids.remove(&id);
@@ -517,7 +539,7 @@ impl eframe::App for GameManagerApp {
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                     ui.horizontal_wrapped(|ui| {
-                        let search_w = (ui.available_width() * 0.24).clamp(150.0, 230.0);
+                        let search_w = (ui.available_width() * 0.19).clamp(135.0, 200.0);
                         let search = egui::TextEdit::singleline(&mut self.search_query)
                             .hint_text("Search games...")
                             .desired_width(search_w)
@@ -575,8 +597,8 @@ impl eframe::App for GameManagerApp {
                             self.set_status(format!("Rescan complete (+{added} new)"));
                         }
                         if ui
-                            .add(toolbar_button("Force GTX 1650 All"))
-                            .on_hover_text("Set High Performance GPU preference for every game")
+                            .add(toolbar_button("Force GPU All"))
+                            .on_hover_text("Set GTX 1650 High Performance GPU preference for every game")
                             .clicked()
                         {
                             let mut fixed = 0;
@@ -593,6 +615,38 @@ impl eframe::App for GameManagerApp {
                             }
                             self.refresh_gpu_cache();
                             self.set_status(format!("Forced GTX 1650 on {fixed} games"));
+                        }
+
+                        let has_urgent = self.stats.is_five_watt_locked()
+                            || self.stats.power_online == Some(false)
+                            || (self.stats.ram_total_gb > 0.0 && self.stats.ram_free_gb < 3.5);
+                        let opt_btn = egui::Button::new(
+                            RichText::new("Optimizer")
+                                .size(12.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(if has_urgent {
+                            Color32::from_rgb(185, 28, 28)
+                        } else {
+                            Color32::from_rgb(79, 70, 229)
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if has_urgent {
+                                Color32::from_rgb(239, 68, 68)
+                            } else {
+                                Color32::from_rgb(99, 102, 241)
+                            },
+                        ))
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(0.0, 26.0));
+                        if ui
+                            .add(opt_btn)
+                            .on_hover_text("Open Smart Optimizer & Copy Diagnostics for Antigravity")
+                            .clicked()
+                        {
+                            self.open_optimizer(None);
                         }
 
                         if ui
@@ -685,6 +739,7 @@ impl eframe::App for GameManagerApp {
             });
 
         self.render_edit_modal(ctx);
+        self.render_optimizer_modal(ctx);
     }
 }
 
@@ -977,6 +1032,32 @@ impl GameManagerApp {
                                         Color32::from_rgb(153, 27, 27),
                                     );
                                 }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let opt_pill = egui::Button::new(
+                                            RichText::new("Optimize")
+                                                .size(10.8)
+                                                .color(Color32::from_rgb(199, 210, 254)),
+                                        )
+                                        .fill(Color32::from_rgb(38, 35, 82))
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            Color32::from_rgb(79, 70, 229),
+                                        ))
+                                        .rounding(Rounding::same(6.0))
+                                        .min_size(Vec2::new(0.0, 20.0));
+                                        if ui
+                                            .add(opt_pill)
+                                            .on_hover_text(
+                                                "Check performance issues & fixes for this game",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.open_optimizer(Some(&game.id));
+                                        }
+                                    },
+                                );
                             },
                         );
 
@@ -1273,6 +1354,360 @@ impl GameManagerApp {
             self.edit_modal = Some(modal);
         }
     }
+
+    fn render_optimizer_modal(&mut self, ctx: &egui::Context) {
+        let Some(report) = self.optimizer_report.take() else {
+            return;
+        };
+
+        let mut keep_open = true;
+        let mut rescan_requested = false;
+        let mut pending_fix: Option<FixAction> = None;
+        let mut copy_requested = false;
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            keep_open = false;
+        }
+
+        let screen = ctx.screen_rect();
+        let modal_w = (screen.width() - 40.0).clamp(360.0, 660.0);
+        let max_scroll_h = (screen.height() - 210.0).clamp(260.0, 460.0);
+        let row_w = (modal_w - 36.0).max(260.0);
+
+        // Soft dimmed backdrop so the optimizer panel stands out cleanly above the grid
+        egui::Area::new(egui::Id::new("optimizer_backdrop"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Middle)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(rect, Rounding::ZERO, Color32::from_rgba_unmultiplied(5, 8, 14, 165));
+                if resp.clicked() {
+                    keep_open = false;
+                }
+            });
+
+        let title = if let Some(fid) = &report.focus_game_id {
+            let name = self
+                .store
+                .games
+                .iter()
+                .find(|g| &g.id == fid)
+                .map(|g| g.name.as_str())
+                .unwrap_or("Game");
+            format!("Smart Optimizer — {name}")
+        } else {
+            "Smart Optimizer — PC & Games".to_string()
+        };
+
+        let score_color = if report.score >= 85 {
+            ACCENT_GREEN
+        } else if report.score >= 60 {
+            ACCENT_AMBER
+        } else {
+            ACCENT_RED
+        };
+
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(modal_w, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(modal_w - 20.0);
+
+                // Top Summary Bar: Score + Action buttons
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(24, 31, 46))
+                        .stroke(Stroke::new(1.0_f32, score_color))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("Health: {}/100", report.score))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(score_color),
+                            );
+                        });
+
+                    if ui.add(toolbar_button("Re-scan")).clicked() {
+                        rescan_requested = true;
+                    }
+
+                    let copy_btn = egui::Button::new(
+                        RichText::new("Copy for Antigravity")
+                            .size(12.2)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(ACCENT_BLUE)
+                    .rounding(Rounding::same(6.0))
+                    .min_size(Vec2::new(0.0, 26.0));
+                    if ui
+                        .add(copy_btn)
+                        .on_hover_text(
+                            "Copies live telemetry & findings — paste directly into Antigravity chat for deeper tuning",
+                        )
+                        .clicked()
+                    {
+                        copy_requested = true;
+                    }
+
+                    if report.focus_game_id.is_some()
+                        && ui.add(toolbar_button("Show All Games")).clicked()
+                    {
+                        // Re-scan across all games
+                        self.optimizer_report =
+                            Some(run_diagnostics(&self.store, &self.stats, None));
+                        return;
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.add(egui::Separator::default().spacing(1.0));
+                ui.add_space(8.0);
+
+                egui::ScrollArea::vertical()
+                    .max_height(max_scroll_h)
+                    .min_scrolled_height(max_scroll_h.min(360.0))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(row_w);
+                        // Section 1: PC Health
+                        ui.label(
+                            RichText::new("PC HEALTH")
+                                .size(11.0)
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                        for f in &report.pc_findings {
+                            if let Some(act) = render_finding_row(ui, f, row_w) {
+                                pending_fix = Some(act);
+                            }
+                            ui.add_space(5.0);
+                        }
+
+                        // Section 2: Game Checks
+                        for (_gid, gname, findings) in &report.game_findings {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(gname.to_uppercase())
+                                    .size(11.0)
+                                    .strong()
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+                            for f in findings {
+                                if let Some(act) = render_finding_row(ui, f, row_w) {
+                                    pending_fix = Some(act);
+                                }
+                                ui.add_space(5.0);
+                            }
+                        }
+
+                        // Section 3: Background RAM Apps
+                        if !report.top_ram_apps.is_empty() {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("BACKGROUND APPS USING RAM")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+                            for app in &report.top_ram_apps {
+                                egui::Frame::none()
+                                    .fill(BG_SURFACE)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .rounding(Rounding::same(7.0))
+                                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width((row_w - 22.0).max(180.0));
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&app.name)
+                                                    .size(12.2)
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{} MB", app.ram_mb))
+                                                    .size(11.5)
+                                                    .color(ACCENT_AMBER),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let close_btn = egui::Button::new(
+                                                        RichText::new("Close")
+                                                            .size(11.0)
+                                                            .color(Color32::from_rgb(248, 113, 113)),
+                                                    )
+                                                    .fill(Color32::from_rgb(38, 26, 32))
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        Color32::from_rgb(90, 42, 48),
+                                                    ))
+                                                    .rounding(Rounding::same(5.0))
+                                                    .min_size(Vec2::new(54.0, 22.0));
+                                                    if ui
+                                                        .add(close_btn)
+                                                        .on_hover_text(format!(
+                                                            "Close {} (PID {}) to free RAM",
+                                                            app.name, app.pid
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        pending_fix = Some(FixAction::KillProcess {
+                                                            pid: app.pid,
+                                                            name: app.name.clone(),
+                                                        });
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(5.0);
+                            }
+                        }
+                    });
+
+                ui.add_space(8.0);
+                ui.add(egui::Separator::default().spacing(1.0));
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Tip: Paste the copied diagnostics into Antigravity for custom tuning.")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let done_btn = egui::Button::new("Close")
+                            .min_size(Vec2::new(72.0, 26.0))
+                            .rounding(Rounding::same(6.0));
+                        if ui.add(done_btn).clicked() {
+                            keep_open = false;
+                        }
+                    });
+                });
+            });
+
+        if copy_requested {
+            let prompt = build_antigravity_prompt(&report, &self.store, &self.stats);
+            ctx.copy_text(prompt);
+            self.set_status("Copied diagnostics snapshot — paste it into Antigravity!");
+        }
+
+        if let Some(action) = pending_fix {
+            match apply_fix(&action) {
+                Ok(msg) => {
+                    self.set_status(msg);
+                    self.refresh_gpu_cache();
+                }
+                Err(e) => self.set_status(format!("Fix failed: {e}")),
+            }
+            rescan_requested = true;
+        }
+
+        if self.optimizer_report.is_some() {
+            return; // "Show All Games" already populated a fresh report
+        }
+
+        if keep_open {
+            if rescan_requested {
+                self.optimizer_report = Some(run_diagnostics(
+                    &self.store,
+                    &self.stats,
+                    report.focus_game_id.as_deref(),
+                ));
+            } else {
+                self.optimizer_report = Some(report);
+            }
+        }
+    }
+}
+
+fn render_finding_row(ui: &mut egui::Ui, f: &Finding, row_w: f32) -> Option<FixAction> {
+    let mut clicked_fix = None;
+    let dot_color = match f.severity {
+        Severity::Ok => ACCENT_GREEN,
+        Severity::Warn => ACCENT_AMBER,
+        Severity::Critical => ACCENT_RED,
+    };
+    let inner_w = (row_w - 22.0).max(180.0);
+
+    egui::Frame::none()
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(
+            1.0_f32,
+            match f.severity {
+                Severity::Critical => Color32::from_rgb(127, 29, 29),
+                Severity::Warn => Color32::from_rgb(113, 63, 18),
+                Severity::Ok => BORDER_SUBTLE,
+            },
+        ))
+        .rounding(Rounding::same(7.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(8.0, 20.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 4.0, dot_color);
+
+                let text_w = if f.fix.is_some() {
+                    (inner_w - 134.0).max(120.0)
+                } else {
+                    (inner_w - 20.0).max(140.0)
+                };
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(text_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.label(
+                            RichText::new(&f.title)
+                                .size(12.2)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(&f.detail)
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                    },
+                );
+
+                if let (Some(action), Some(label)) = (&f.fix, &f.fix_label) {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new(label).size(11.0).strong().color(Color32::WHITE),
+                        )
+                        .fill(if f.severity == Severity::Ok {
+                            Color32::from_rgb(41, 52, 74)
+                        } else {
+                            ACCENT_BLUE
+                        })
+                        .rounding(Rounding::same(5.0))
+                        .min_size(Vec2::new(86.0, 24.0));
+                        if ui.add(btn).clicked() {
+                            clicked_fix = Some(action.clone());
+                        }
+                    });
+                }
+            });
+        });
+
+    clicked_fix
 }
 
 fn apply_dark_theme(ctx: &egui::Context) {

@@ -2,6 +2,7 @@
 
 mod icon_extract;
 mod models;
+mod optimizer;
 mod system_ops;
 mod ui;
 
@@ -17,9 +18,16 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let open_optimizer_on_start = std::env::args().any(|a| a == "--optimizer");
     eframe::run_native(
         "Game Hub",
         options,
-        Box::new(|cc| Ok(Box::new(GameManagerApp::new(cc)))),
+        Box::new(move |cc| {
+            let mut app = GameManagerApp::new(cc);
+            if open_optimizer_on_start {
+                app.open_optimizer(None);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
