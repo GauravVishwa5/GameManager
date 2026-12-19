@@ -5,14 +5,30 @@ use crate::system_ops::{
     set_nvidia_forced,
 };
 use eframe::egui::{
-    self, Color32, ColorImage, FontId, RichText, Rounding, Stroke, TextureHandle, TextureOptions,
-    Vec2,
+    self, Color32, ColorImage, FontId, Rect, RichText, Rounding, Stroke, TextureHandle,
+    TextureOptions, Vec2,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use sysinfo::System;
+
+// Palette
+const BG_APP: Color32 = Color32::from_rgb(11, 14, 20);
+const BG_CHROME: Color32 = Color32::from_rgb(15, 19, 27);
+const BG_CARD: Color32 = Color32::from_rgb(20, 25, 36);
+const BG_SURFACE: Color32 = Color32::from_rgb(26, 33, 47);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(33, 42, 59);
+const BORDER_CARD: Color32 = Color32::from_rgb(41, 52, 72);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(148, 163, 184);
+const TEXT_MUTED: Color32 = Color32::from_rgb(100, 116, 139);
+const ACCENT_BLUE: Color32 = Color32::from_rgb(37, 99, 235);
+const ACCENT_GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
+const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68);
+const ACCENT_SKY: Color32 = Color32::from_rgb(56, 189, 248);
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum FilterTab {
@@ -184,6 +200,42 @@ impl GameManagerApp {
             });
         }
     }
+
+    fn short_gpu_name(&self) -> String {
+        let name = self.stats.gpu_name.trim();
+        if name.is_empty() {
+            return "GPU".to_string();
+        }
+        name.replace("NVIDIA GeForce ", "")
+            .replace("NVIDIA ", "")
+            .trim()
+            .to_string()
+    }
+
+    fn gpu_tooltip(&self) -> String {
+        let mut lines = Vec::new();
+        if !self.stats.gpu_name.is_empty() {
+            lines.push(self.stats.gpu_name.clone());
+        }
+        if let (Some(used), Some(total)) = (self.stats.gpu_mem_used_mb, self.stats.gpu_mem_total_mb)
+        {
+            lines.push(format!("VRAM: {used} / {total} MB"));
+        }
+        if let Some(util) = self.stats.gpu_util_pct {
+            lines.push(format!("Utilization: {util}%"));
+        }
+        if self.stats.sw_power_cap {
+            lines.push("Power cap active".to_string());
+        }
+        if self.stats.sw_thermal_slowdown {
+            lines.push("Thermal slowdown active".to_string());
+        }
+        if lines.is_empty() {
+            "Waiting for GPU telemetry...".to_string()
+        } else {
+            lines.join("\n")
+        }
+    }
 }
 
 impl eframe::App for GameManagerApp {
@@ -205,79 +257,125 @@ impl eframe::App for GameManagerApp {
             self.refresh_gpu_cache();
         }
 
+        let viewport_w = ctx.screen_rect().width();
+
         // Top Header & Live Hardware Telemetry
         egui::TopBottomPanel::top("top_bar")
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(14, 17, 24))
-                    .inner_margin(egui::Margin::symmetric(18.0, 12.0)),
+                    .fill(BG_CHROME)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("GAME HUB")
-                            .font(FontId::proportional(20.0))
-                            .strong()
-                            .color(Color32::from_rgb(240, 246, 255)),
-                    );
-                    ui.add_space(12.0);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                // GPU Health Pill data
+                let gpu_label = if self.stats.gpu_name.is_empty() {
+                    "GPU: Checking...".to_string()
+                } else {
+                    let mut parts = vec![self.short_gpu_name()];
+                    if let Some(t) = self.stats.gpu_temp_c {
+                        parts.push(format!("{t}°C"));
+                    }
+                    match (self.stats.gpu_power_w, self.stats.gpu_power_limit_w) {
+                        (Some(d), Some(l)) => parts.push(format!("{d:.1}/{l:.0}W")),
+                        (Some(d), None) => parts.push(format!("{d:.1}W")),
+                        _ => {}
+                    }
+                    if let Some(c) = self.stats.gpu_clock_mhz {
+                        parts.push(format!("{c} MHz"));
+                    }
+                    parts.join("  •  ")
+                };
 
-                    // GPU Health Pill
-                    let gpu_label = if self.stats.gpu_name.is_empty() {
-                        "GPU: Checking...".to_string()
+                let gpu_color = if self.stats.is_five_watt_locked() {
+                    ACCENT_RED
+                } else if self.stats.gpu_temp_c.is_some_and(|t| t >= 82) {
+                    ACCENT_AMBER
+                } else {
+                    ACCENT_GREEN
+                };
+                let gpu_tip = self.gpu_tooltip();
+
+                let ram_label = format!(
+                    "CPU {:.0}%  •  RAM {:.1}/{:.1} GB free",
+                    self.stats.cpu_usage_pct, self.stats.ram_free_gb, self.stats.ram_total_gb
+                );
+                let ram_color = if self.stats.ram_free_gb < 3.5 && self.stats.ram_total_gb > 0.0 {
+                    ACCENT_AMBER
+                } else {
+                    ACCENT_SKY
+                };
+
+                let ac_info = self.stats.power_online.map(|ac| {
+                    if ac {
+                        (
+                            "AC Plugged In",
+                            ACCENT_GREEN,
+                            "Running on AC power — full GPU performance available",
+                        )
                     } else {
-                        let temp = self
-                            .stats
-                            .gpu_temp_c
-                            .map(|t| format!("{t}°C"))
-                            .unwrap_or_else(|| "--".into());
-                        let pwr = match (self.stats.gpu_power_w, self.stats.gpu_power_limit_w) {
-                            (Some(d), Some(l)) => format!("{d:.1}W / {l:.0}W"),
-                            (Some(d), None) => format!("{d:.1}W"),
-                            _ => "--".into(),
-                        };
-                        let clk = self
-                            .stats
-                            .gpu_clock_mhz
-                            .map(|c| format!("{c} MHz"))
-                            .unwrap_or_default();
-                        format!("{}  |  {}  |  {}  |  {}", self.stats.gpu_name, temp, pwr, clk)
-                    };
-
-                    let gpu_color = if self.stats.is_five_watt_locked() {
-                        Color32::from_rgb(239, 68, 68)
-                    } else if self.stats.gpu_temp_c.is_some_and(|t| t >= 82) {
-                        Color32::from_rgb(245, 158, 11)
-                    } else {
-                        Color32::from_rgb(34, 197, 94)
-                    };
-
-                    pill(ui, &gpu_label, gpu_color);
-
-                    let ram_color = if self.stats.ram_free_gb < 3.5 && self.stats.ram_total_gb > 0.0
-                    {
-                        Color32::from_rgb(245, 158, 11)
-                    } else {
-                        Color32::from_rgb(56, 189, 248)
-                    };
-                    pill(
-                        ui,
-                        &format!(
-                            "CPU: {:.0}%  |  Free RAM: {:.1} / {:.1} GB",
-                            self.stats.cpu_usage_pct, self.stats.ram_free_gb, self.stats.ram_total_gb
-                        ),
-                        ram_color,
-                    );
-
-                    if let Some(ac) = self.stats.power_online {
-                        let (ac_text, ac_col) = if ac {
-                            ("AC Plugged In", Color32::from_rgb(34, 197, 94))
-                        } else {
-                            ("On Battery (Plug In!)", Color32::from_rgb(239, 68, 68))
-                        };
-                        pill(ui, ac_text, ac_col);
+                        (
+                            "On Battery!",
+                            ACCENT_RED,
+                            "Plug in your charger for full GPU clocks",
+                        )
                     }
                 });
+
+                let brand = |ui: &mut egui::Ui| {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(10.0, 22.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 4.5, ACCENT_BLUE);
+                    ui.label(
+                        RichText::new("GAME HUB")
+                            .font(FontId::proportional(18.5))
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                };
+
+                if viewport_w >= 860.0 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        brand(ui);
+                        ui.add_space(6.0);
+                        pill(ui, &gpu_label, gpu_color).on_hover_text(gpu_tip);
+                        pill(ui, &ram_label, ram_color);
+                        if let Some((ac_text, ac_col, ac_tip)) = ac_info {
+                            pill(ui, ac_text, ac_col).on_hover_text(ac_tip);
+                        }
+                    });
+                } else {
+                    // Narrow layout: two neat rows so telemetry pills never clip off-screen
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        brand(ui);
+                        if let Some((ac_text, ac_col, ac_tip)) = ac_info {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    pill(ui, ac_text, ac_col).on_hover_text(ac_tip);
+                                },
+                            );
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let compact_gpu = if viewport_w < 680.0 {
+                            self.stats
+                                .gpu_temp_c
+                                .map(|t| format!("{} • {t}°C", self.short_gpu_name()))
+                                .unwrap_or_else(|| self.short_gpu_name())
+                        } else {
+                            gpu_label.clone()
+                        };
+                        pill(ui, &compact_gpu, gpu_color).on_hover_text(gpu_tip);
+                        pill(ui, &ram_label, ram_color);
+                    });
+                }
 
                 // Alert Banners
                 if self.stats.is_five_watt_locked() {
@@ -303,24 +401,47 @@ impl eframe::App for GameManagerApp {
         egui::TopBottomPanel::bottom("status_bar")
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(14, 17, 24))
-                    .inner_margin(egui::Margin::symmetric(18.0, 8.0)),
+                    .fill(BG_CHROME)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(16.0, 7.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let count = self.store.games.len();
-                    ui.label(
-                        RichText::new(format!("{count} games in library  •  {}", self.status_msg))
-                            .size(12.0)
-                            .color(Color32::from_rgb(148, 163, 184)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Auto-GTX 1650 + Playtime Tracker")
-                                .size(11.5)
-                                .color(Color32::from_rgb(100, 116, 139)),
+                    let running = self.running_ids.len();
+                    let left_text = if running > 0 {
+                        format!(
+                            "{count} games  •  {running} running  •  {}",
+                            self.status_msg
+                        )
+                    } else {
+                        format!("{count} games in library  •  {}", self.status_msg)
+                    };
+
+                    if viewport_w >= 620.0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("Auto-GTX 1650  •  Playtime Tracker")
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(left_text).size(12.0).color(TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(left_text).size(12.0).color(TEXT_SECONDARY),
+                            )
+                            .truncate(),
                         );
-                    });
+                    }
                 });
             });
 
@@ -328,82 +449,113 @@ impl eframe::App for GameManagerApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(11, 14, 20))
-                    .inner_margin(egui::Margin::symmetric(18.0, 14.0)),
+                    .fill(BG_APP)
+                    .inner_margin(egui::Margin::symmetric(16.0, 12.0)),
             )
             .show(ctx, |ui| {
-                // Toolbar
-                ui.horizontal_wrapped(|ui| {
-                    let search = egui::TextEdit::singleline(&mut self.search_query)
-                        .hint_text("Search games...")
-                        .desired_width(210.0);
-                    ui.add(search);
+                // Responsive Toolbar
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let search_w = (ui.available_width() * 0.24).clamp(150.0, 230.0);
+                        let search = egui::TextEdit::singleline(&mut self.search_query)
+                            .hint_text("Search games...")
+                            .desired_width(search_w)
+                            .margin(egui::Margin::symmetric(8.0, 5.0));
+                        ui.add(search);
 
-                    ui.add_space(6.0);
-                    for (tab, label) in [
-                        (FilterTab::All, "All"),
-                        (FilterTab::PcGame, "PC Games"),
-                        (FilterTab::Emulator, "Ports"),
-                        (FilterTab::Roblox, "Roblox"),
-                    ] {
-                        let selected = self.filter == tab;
-                        if ui.selectable_label(selected, label).clicked() {
-                            self.filter = tab;
-                        }
-                    }
-
-                    ui.add_space(10.0);
-                    if ui.button("+ Add Game").clicked() {
-                        self.open_add_dialog();
-                    }
-                    if ui.button("Rescan Drives").clicked() {
-                        let before = self.store.games.len();
-                        self.store.games =
-                            scan_known_games(&self.store.settings.scan_dirs, &self.store.games);
-                        let added = self.store.games.len().saturating_sub(before);
-                        let _ = save_store(&self.store);
-                        self.refresh_gpu_cache();
-                        self.set_status(format!("Rescan complete (+{added} new)"));
-                    }
-                    if ui.button("Force GTX 1650 All").clicked() {
-                        let mut fixed = 0;
-                        for g in &self.store.games {
-                            if set_nvidia_forced(&g.exe_path).is_ok() {
-                                fixed += 1;
+                        for (tab, label) in [
+                            (FilterTab::All, "All"),
+                            (FilterTab::PcGame, "PC Games"),
+                            (FilterTab::Emulator, "Ports"),
+                            (FilterTab::Roblox, "Roblox"),
+                        ] {
+                            let selected = self.filter == tab;
+                            let btn = egui::Button::new(
+                                RichText::new(label).size(12.5).color(if selected {
+                                    Color32::WHITE
+                                } else {
+                                    TEXT_SECONDARY
+                                }),
+                            )
+                            .fill(if selected { ACCENT_BLUE } else { BG_SURFACE })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if selected {
+                                    ACCENT_BLUE
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ))
+                            .rounding(Rounding::same(14.0))
+                            .min_size(Vec2::new(0.0, 26.0));
+                            if ui.add(btn).clicked() {
+                                self.filter = tab;
                             }
-                            if let Some(w) = &g.watch_process_name {
-                                let sib = Path::new(&g.working_dir).join(w);
-                                if sib.is_file() {
-                                    let _ = set_nvidia_forced(&sib.to_string_lossy());
+                        }
+
+                        if ui
+                            .add(toolbar_button("+ Add Game"))
+                            .on_hover_text("Add a game executable manually")
+                            .clicked()
+                        {
+                            self.open_add_dialog();
+                        }
+                        if ui
+                            .add(toolbar_button("Rescan"))
+                            .on_hover_text("Scan configured drives for installed games")
+                            .clicked()
+                        {
+                            let before = self.store.games.len();
+                            self.store.games =
+                                scan_known_games(&self.store.settings.scan_dirs, &self.store.games);
+                            let added = self.store.games.len().saturating_sub(before);
+                            let _ = save_store(&self.store);
+                            self.refresh_gpu_cache();
+                            self.set_status(format!("Rescan complete (+{added} new)"));
+                        }
+                        if ui
+                            .add(toolbar_button("Force GTX 1650 All"))
+                            .on_hover_text("Set High Performance GPU preference for every game")
+                            .clicked()
+                        {
+                            let mut fixed = 0;
+                            for g in &self.store.games {
+                                if set_nvidia_forced(&g.exe_path).is_ok() {
+                                    fixed += 1;
+                                }
+                                if let Some(w) = &g.watch_process_name {
+                                    let sib = Path::new(&g.working_dir).join(w);
+                                    if sib.is_file() {
+                                        let _ = set_nvidia_forced(&sib.to_string_lossy());
+                                    }
                                 }
                             }
+                            self.refresh_gpu_cache();
+                            self.set_status(format!("Forced GTX 1650 on {fixed} games"));
                         }
-                        self.refresh_gpu_cache();
-                        self.set_status(format!("Forced GTX 1650 on {fixed} games"));
-                    }
 
-                    ui.add_space(8.0);
-                    if ui
-                        .checkbox(
-                            &mut self.store.settings.auto_force_nvidia,
-                            "Auto-force GPU",
-                        )
-                        .changed()
-                    {
-                        let _ = save_store(&self.store);
-                    }
-                    if ui
-                        .checkbox(
-                            &mut self.store.settings.minimize_on_launch,
-                            "Minimize on Play",
-                        )
-                        .changed()
-                    {
-                        let _ = save_store(&self.store);
-                    }
+                        if ui
+                            .checkbox(&mut self.store.settings.auto_force_nvidia, "Auto-force GPU")
+                            .changed()
+                        {
+                            let _ = save_store(&self.store);
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.store.settings.minimize_on_launch,
+                                "Minimize on Play",
+                            )
+                            .changed()
+                        {
+                            let _ = save_store(&self.store);
+                        }
+                    });
                 });
 
-                ui.add_space(14.0);
+                ui.add_space(10.0);
+                ui.add(egui::Separator::default().spacing(1.0));
+                ui.add_space(10.0);
 
                 // Filtered list
                 let query = self.search_query.trim().to_lowercase();
@@ -423,32 +575,53 @@ impl eframe::App for GameManagerApp {
 
                 if visible_games.is_empty() {
                     ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new("No matching games. Click '+ Add Game' or 'Rescan Drives'.")
-                                .size(15.0)
-                                .color(Color32::from_rgb(148, 163, 184)),
-                        );
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(40.0);
+                            ui.label(
+                                RichText::new("No matching games found")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Try clearing your search or click '+ Add Game' / 'Rescan'.")
+                                    .size(12.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
                     });
                     return;
                 }
 
-                // Game Grid
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let avail = ui.available_width();
-                    let card_w = 320.0;
-                    let spacing = 14.0;
-                    let cols = ((avail + spacing) / (card_w + spacing)).floor().max(1.0_f32) as usize;
+                // Responsive Game Grid
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(2.0);
+                        let scrollbar_reserve = 14.0;
+                        let avail = (ui.available_width() - scrollbar_reserve).max(240.0);
+                        let spacing = 14.0;
+                        let min_card_w = 264.0;
+                        let cols =
+                            (((avail + spacing) / (min_card_w + spacing)).floor() as usize).max(1);
+                        let card_w = ((avail - spacing * (cols as f32 - 1.0)) / cols as f32)
+                            .floor()
+                            .max(220.0);
 
-                    for chunk in visible_games.chunks(cols) {
-                        ui.horizontal(|ui| {
-                            for game in chunk {
-                                self.render_game_card(ui, ctx, game, card_w);
+                        for (row_idx, chunk) in visible_games.chunks(cols).enumerate() {
+                            if row_idx > 0 {
                                 ui.add_space(spacing);
                             }
-                        });
-                        ui.add_space(spacing);
-                    }
-                });
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = spacing;
+                                for game in chunk {
+                                    self.render_game_card(ui, ctx, game, card_w);
+                                }
+                            });
+                        }
+                        ui.add_space(10.0);
+                    });
             });
 
         self.render_edit_modal(ctx);
@@ -461,179 +634,344 @@ impl GameManagerApp {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         game: &GameEntry,
-        width: f32,
+        card_w: f32,
     ) {
         let is_running = self.running_ids.contains(&game.id);
         let gpu_ok = *self.gpu_forced_cache.get(&game.id).unwrap_or(&false);
         let exists = Path::new(&game.exe_path).is_file();
         let cover_tex = self.load_cover_texture(ctx, game);
 
+        let margin = 11.0_f32;
+        let border = 1.0_f32;
+        let inner_w = (card_w - margin * 2.0 - border * 2.0).max(160.0);
+        let banner_h = (inner_w * 0.38).clamp(100.0, 140.0);
+
         let card_frame = egui::Frame::none()
-            .fill(Color32::from_rgb(22, 27, 38))
+            .fill(BG_CARD)
             .stroke(Stroke::new(
-                1.0,
-                if is_running {
-                    Color32::from_rgb(34, 197, 94)
-                } else {
-                    Color32::from_rgb(38, 46, 63)
-                },
+                border,
+                if is_running { ACCENT_GREEN } else { BORDER_CARD },
             ))
             .rounding(Rounding::same(12.0))
-            .inner_margin(egui::Margin::same(12.0));
+            .inner_margin(egui::Margin::same(margin));
 
-        card_frame.show(ui, |ui| {
-            ui.set_width(width - 26.0);
+        // Allocate an explicit top-down vertical box so we NEVER inherit the parent row's horizontal layout.
+        ui.allocate_ui_with_layout(
+            Vec2::new(card_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(card_w);
+                ui.set_max_width(card_w);
 
-            // Cover banner
-            let banner_size = Vec2::new(width - 26.0, 128.0);
-            if let Some(tex) = cover_tex {
-                ui.add(
-                    egui::Image::new(&tex)
-                        .fit_to_exact_size(banner_size)
-                        .rounding(Rounding::same(8.0)),
-                );
-            } else {
-                let (rect, _) = ui.allocate_exact_size(banner_size, egui::Sense::hover());
-                let accent = banner_color(&game.name);
-                ui.painter().rect_filled(rect, Rounding::same(8.0), accent);
-                let initials: String = game
-                    .name
-                    .split_whitespace()
-                    .take(3)
-                    .filter_map(|w| w.chars().next())
-                    .collect::<String>()
-                    .to_uppercase();
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    initials,
-                    FontId::proportional(34.0),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 210),
-                );
-                ui.painter().text(
-                    rect.left_bottom() + Vec2::new(10.0, -8.0),
-                    egui::Align2::LEFT_BOTTOM,
-                    game.category.label(),
-                    FontId::proportional(11.0),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 190),
-                );
-            }
+                card_frame.show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
 
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(&game.name)
-                    .size(16.0)
-                    .strong()
-                    .color(Color32::from_rgb(241, 245, 249)),
-            );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
 
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Played: {}  •  Runs: {}",
-                        format_playtime(game.playtime_seconds),
-                        game.launch_count
-                    ))
-                    .size(11.5)
-                    .color(Color32::from_rgb(148, 163, 184)),
-                );
-            });
+                        // Cover banner
+                        let (banner_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(inner_w, banner_h),
+                            egui::Sense::hover(),
+                        );
 
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if gpu_ok {
-                    small_badge(ui, "GTX 1650 Forced", Color32::from_rgb(22, 101, 52));
-                } else if ui
-                    .small_button("Force GTX 1650")
-                    .on_hover_text("Set Windows High Performance GPU preference")
-                    .clicked()
-                {
-                    if set_nvidia_forced(&game.exe_path).is_ok() {
-                        self.gpu_forced_cache.insert(game.id.clone(), true);
-                        self.set_status(format!("Forced GTX 1650 for {}", game.name));
-                    }
-                }
-                if !exists {
-                    small_badge(ui, "EXE Missing", Color32::from_rgb(153, 27, 27));
-                }
-            });
-
-            ui.add_space(10.0);
-
-            // Primary Play button
-            let play_btn = egui::Button::new(
-                RichText::new(if is_running { "● RUNNING" } else { "▶ PLAY" })
-                    .size(14.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            )
-            .fill(if is_running {
-                Color32::from_rgb(21, 128, 61)
-            } else if exists {
-                Color32::from_rgb(37, 99, 235)
-            } else {
-                Color32::from_rgb(71, 85, 105)
-            })
-            .min_size(Vec2::new(ui.available_width(), 34.0))
-            .rounding(Rounding::same(8.0));
-
-            if ui.add_enabled(exists && !is_running, play_btn).clicked() {
-                self.launch(ctx, &game.id);
-            }
-
-            ui.add_space(6.0);
-
-            // Secondary actions
-            ui.horizontal_wrapped(|ui| {
-                if let Some(cfg) = &game.config_path {
-                    if ui.small_button("Config").clicked() {
-                        open_file_default(cfg);
-                    }
-                }
-                if ui.small_button("Folder").clicked() {
-                    open_path(&game.working_dir);
-                }
-                if ui.small_button("Cover").clicked() {
-                    if let Some(img) = rfd::FileDialog::new()
-                        .add_filter("Image", &["png", "jpg", "jpeg", "bmp", "ico"])
-                        .set_title("Choose Cover Image")
-                        .pick_file()
-                    {
-                        if let Some(g) = self.store.games.iter_mut().find(|x| x.id == game.id) {
-                            g.cover_path = Some(img.to_string_lossy().to_string());
+                        if let Some(tex) = cover_tex {
+                            let uv = center_crop_uv(tex.size_vec2(), banner_rect.size());
+                            egui::Image::new(&tex)
+                                .uv(uv)
+                                .rounding(Rounding::same(8.0))
+                                .paint_at(ui, banner_rect);
+                            // Subtle bottom scrim for legibility
+                            let scrim = Rect::from_min_max(
+                                egui::pos2(banner_rect.left(), banner_rect.bottom() - 36.0),
+                                banner_rect.max,
+                            );
+                            ui.painter().rect_filled(
+                                scrim,
+                                Rounding {
+                                    nw: 0.0,
+                                    ne: 0.0,
+                                    sw: 8.0,
+                                    se: 8.0,
+                                },
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                            );
+                        } else {
+                            let base = banner_color(&game.name);
+                            ui.painter()
+                                .rect_filled(banner_rect, Rounding::same(8.0), base);
+                            // Soft bottom scrim for crisp category contrast (no harsh mid seam)
+                            let scrim = Rect::from_min_max(
+                                egui::pos2(banner_rect.left(), banner_rect.bottom() - 30.0),
+                                banner_rect.max,
+                            );
+                            ui.painter().rect_filled(
+                                scrim,
+                                Rounding {
+                                    nw: 0.0,
+                                    ne: 0.0,
+                                    sw: 8.0,
+                                    se: 8.0,
+                                },
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 72),
+                            );
+                            // Subtle inner sheen border
+                            ui.painter().rect_stroke(
+                                banner_rect.shrink(0.5),
+                                Rounding::same(8.0),
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+                            );
+                            let initials: String = game
+                                .name
+                                .split_whitespace()
+                                .take(3)
+                                .filter_map(|w| w.chars().next())
+                                .collect::<String>()
+                                .to_uppercase();
+                            ui.painter().text(
+                                banner_rect.center() - Vec2::new(0.0, 6.0),
+                                egui::Align2::CENTER_CENTER,
+                                initials,
+                                FontId::proportional(34.0),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                            );
                         }
-                        self.cover_textures.remove(&game.id);
-                        let _ = save_store(&self.store);
-                        self.set_status(format!("Updated cover for {}", game.name));
-                    }
-                }
-                if ui.small_button("Shortcut").clicked() {
-                    match create_desktop_shortcut(&game.name, &game.exe_path, &game.working_dir) {
-                        Ok(()) => {
-                            self.set_status(format!("Desktop shortcut created for {}", game.name))
+
+                        // Category label pinned bottom-left inside banner
+                        ui.painter().text(
+                            banner_rect.left_bottom() + Vec2::new(10.0, -8.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            game.category.label(),
+                            FontId::proportional(11.0),
+                            Color32::from_rgba_unmultiplied(241, 245, 249, 220),
+                        );
+
+                        // Running indicator pinned top-right inside banner
+                        if is_running {
+                            let badge_rect = Rect::from_min_size(
+                                egui::pos2(banner_rect.right() - 78.0, banner_rect.top() + 8.0),
+                                Vec2::new(70.0, 20.0),
+                            );
+                            ui.painter().rect_filled(
+                                badge_rect,
+                                Rounding::same(10.0),
+                                Color32::from_rgba_unmultiplied(21, 128, 61, 235),
+                            );
+                            ui.painter().text(
+                                badge_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "● LIVE",
+                                FontId::proportional(10.5),
+                                Color32::WHITE,
+                            );
                         }
-                        Err(e) => self.set_status(format!("Shortcut error: {e}")),
-                    }
-                }
-                if ui.small_button("Edit").clicked() {
-                    self.edit_modal = Some(EditModal {
-                        editing_id: Some(game.id.clone()),
-                        name: game.name.clone(),
-                        exe_path: game.exe_path.clone(),
-                        working_dir: game.working_dir.clone(),
-                        args: game.args.clone(),
-                        config_path: game.config_path.clone().unwrap_or_default(),
-                        category: game.category.clone(),
+
+                        ui.add_space(10.0);
+
+                        // Game title (single-line truncated with tooltip)
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&game.name)
+                                    .size(15.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(format!("{}\n{}", game.name, game.exe_path));
+
+                        ui.add_space(4.0);
+
+                        // Playtime / Runs metadata
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Played: {}  •  Runs: {}",
+                                    format_playtime(game.playtime_seconds),
+                                    game.launch_count
+                                ))
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                            )
+                            .truncate(),
+                        );
+
+                        ui.add_space(8.0);
+
+                        // Status / GPU badge row (fixed height for clean row alignment)
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(inner_w, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if gpu_ok {
+                                    small_badge(
+                                        ui,
+                                        "GTX 1650 Forced",
+                                        Color32::from_rgb(22, 101, 52),
+                                    );
+                                } else {
+                                    let force_btn = egui::Button::new(
+                                        RichText::new("Force GTX 1650")
+                                            .size(11.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(146, 64, 14))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(0.0, 20.0));
+                                    if ui
+                                        .add(force_btn)
+                                        .on_hover_text(
+                                            "Set Windows High Performance GPU preference",
+                                        )
+                                        .clicked()
+                                        && set_nvidia_forced(&game.exe_path).is_ok()
+                                    {
+                                        self.gpu_forced_cache.insert(game.id.clone(), true);
+                                        self.set_status(format!(
+                                            "Forced GTX 1650 for {}",
+                                            game.name
+                                        ));
+                                    }
+                                }
+                                if !exists {
+                                    small_badge(
+                                        ui,
+                                        "EXE Missing",
+                                        Color32::from_rgb(153, 27, 27),
+                                    );
+                                }
+                            },
+                        );
+
+                        ui.add_space(10.0);
+
+                        // Primary Play button (exact card inner width)
+                        let play_btn = egui::Button::new(
+                            RichText::new(if is_running { "● RUNNING" } else { "▶ PLAY" })
+                                .size(13.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(if is_running {
+                            Color32::from_rgb(21, 128, 61)
+                        } else if exists {
+                            ACCENT_BLUE
+                        } else {
+                            Color32::from_rgb(63, 73, 91)
+                        })
+                        .min_size(Vec2::new(inner_w, 36.0))
+                        .rounding(Rounding::same(8.0));
+
+                        if ui.add_enabled(exists && !is_running, play_btn).clicked() {
+                            self.launch(ctx, &game.id);
+                        }
+
+                        ui.add_space(8.0);
+
+                        // Secondary actions: clean 3x2 uniform grid (no vertical character wrapping!)
+                        let btn_gap = 6.0_f32;
+                        let btn_w = ((inner_w - btn_gap * 2.0) / 3.0).floor().max(52.0);
+                        let btn_h = 26.0_f32;
+                        let has_cfg = game.config_path.is_some();
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = btn_gap;
+                            let cfg_btn = card_action_button("Config", btn_w, btn_h, false);
+                            let resp = ui.add_enabled(has_cfg, cfg_btn).on_hover_text(if has_cfg {
+                                "Open config / log file"
+                            } else {
+                                "No config file set — click Edit to add"
+                            });
+                            if resp.clicked() {
+                                if let Some(cfg) = &game.config_path {
+                                    open_file_default(cfg);
+                                }
+                            }
+
+                            if ui
+                                .add(card_action_button("Folder", btn_w, btn_h, false))
+                                .on_hover_text("Open game folder in Explorer")
+                                .clicked()
+                            {
+                                open_path(&game.working_dir);
+                            }
+
+                            if ui
+                                .add(card_action_button("Cover", btn_w, btn_h, false))
+                                .on_hover_text("Choose a custom cover image")
+                                .clicked()
+                            {
+                                if let Some(img) = rfd::FileDialog::new()
+                                    .add_filter("Image", &["png", "jpg", "jpeg", "bmp", "ico"])
+                                    .set_title("Choose Cover Image")
+                                    .pick_file()
+                                {
+                                    if let Some(g) =
+                                        self.store.games.iter_mut().find(|x| x.id == game.id)
+                                    {
+                                        g.cover_path = Some(img.to_string_lossy().to_string());
+                                    }
+                                    self.cover_textures.remove(&game.id);
+                                    let _ = save_store(&self.store);
+                                    self.set_status(format!("Updated cover for {}", game.name));
+                                }
+                            }
+                        });
+
+                        ui.add_space(btn_gap);
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = btn_gap;
+                            if ui
+                                .add(card_action_button("Shortcut", btn_w, btn_h, false))
+                                .on_hover_text("Create a Desktop shortcut")
+                                .clicked()
+                            {
+                                match create_desktop_shortcut(
+                                    &game.name,
+                                    &game.exe_path,
+                                    &game.working_dir,
+                                ) {
+                                    Ok(()) => self.set_status(format!(
+                                        "Desktop shortcut created for {}",
+                                        game.name
+                                    )),
+                                    Err(e) => self.set_status(format!("Shortcut error: {e}")),
+                                }
+                            }
+
+                            if ui
+                                .add(card_action_button("Edit", btn_w, btn_h, false))
+                                .on_hover_text("Edit game name, executable, args, or config")
+                                .clicked()
+                            {
+                                self.edit_modal = Some(EditModal {
+                                    editing_id: Some(game.id.clone()),
+                                    name: game.name.clone(),
+                                    exe_path: game.exe_path.clone(),
+                                    working_dir: game.working_dir.clone(),
+                                    args: game.args.clone(),
+                                    config_path: game.config_path.clone().unwrap_or_default(),
+                                    category: game.category.clone(),
+                                });
+                            }
+
+                            if ui
+                                .add(card_action_button("Remove", btn_w, btn_h, true))
+                                .on_hover_text("Remove from library (does not delete game files)")
+                                .clicked()
+                            {
+                                self.store.games.retain(|g| g.id != game.id);
+                                let _ = save_store(&self.store);
+                                self.set_status(format!("Removed {} from library", game.name));
+                            }
+                        });
                     });
-                }
-                if ui.small_button("Remove").clicked() {
-                    self.store.games.retain(|g| g.id != game.id);
-                    let _ = save_store(&self.store);
-                    self.set_status(format!("Removed {} from library", game.name));
-                }
-            });
-        });
+                });
+            },
+        );
     }
 
     fn render_edit_modal(&mut self, ctx: &egui::Context) {
@@ -643,6 +981,14 @@ impl GameManagerApp {
         let mut keep_open = true;
         let mut save_clicked = false;
 
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            keep_open = false;
+        }
+
+        let modal_w = (ctx.screen_rect().width() - 40.0).clamp(300.0, 460.0);
+        let label_w = 92.0;
+        let input_w = (modal_w - label_w - 40.0).max(160.0);
+
         egui::Window::new(if modal.editing_id.is_some() {
             "Edit Game"
         } else {
@@ -651,34 +997,73 @@ impl GameManagerApp {
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(modal_w, 0.0))
         .show(ctx, |ui| {
-            ui.set_min_width(430.0);
+            ui.set_width(modal_w - 20.0);
             egui::Grid::new("edit_grid")
                 .num_columns(2)
                 .spacing([10.0, 8.0])
                 .show(ui, |ui| {
                     ui.label("Name:");
-                    ui.text_edit_singleline(&mut modal.name);
+                    ui.add_sized(
+                        [input_w, 24.0],
+                        egui::TextEdit::singleline(&mut modal.name),
+                    );
                     ui.end_row();
 
                     ui.label("Executable:");
-                    ui.text_edit_singleline(&mut modal.exe_path);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [(input_w - 38.0).max(100.0), 24.0],
+                            egui::TextEdit::singleline(&mut modal.exe_path),
+                        );
+                        if ui.button("...").on_hover_text("Browse .exe").clicked() {
+                            if let Some(f) = rfd::FileDialog::new()
+                                .add_filter("Executable", &["exe"])
+                                .pick_file()
+                            {
+                                modal.exe_path = f.to_string_lossy().to_string();
+                                if modal.working_dir.trim().is_empty() {
+                                    modal.working_dir = f
+                                        .parent()
+                                        .map(|p| p.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                }
+                            }
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Working Dir:");
-                    ui.text_edit_singleline(&mut modal.working_dir);
+                    ui.add_sized(
+                        [input_w, 24.0],
+                        egui::TextEdit::singleline(&mut modal.working_dir),
+                    );
                     ui.end_row();
 
                     ui.label("Launch Args:");
-                    ui.text_edit_singleline(&mut modal.args);
+                    ui.add_sized(
+                        [input_w, 24.0],
+                        egui::TextEdit::singleline(&mut modal.args),
+                    );
                     ui.end_row();
 
                     ui.label("Config / Log:");
-                    ui.text_edit_singleline(&mut modal.config_path);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [(input_w - 38.0).max(100.0), 24.0],
+                            egui::TextEdit::singleline(&mut modal.config_path),
+                        );
+                        if ui.button("...").on_hover_text("Browse config/log").clicked() {
+                            if let Some(f) = rfd::FileDialog::new().pick_file() {
+                                modal.config_path = f.to_string_lossy().to_string();
+                            }
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Category:");
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut modal.category, GameCategory::PcGame, "PC Game");
                         ui.selectable_value(&mut modal.category, GameCategory::Emulator, "Port");
                         ui.selectable_value(&mut modal.category, GameCategory::Roblox, "Roblox");
@@ -689,11 +1074,18 @@ impl GameManagerApp {
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
+                let save_btn = egui::Button::new(RichText::new("Save").strong().color(Color32::WHITE))
+                    .fill(ACCENT_BLUE)
+                    .min_size(Vec2::new(76.0, 28.0))
+                    .rounding(Rounding::same(6.0));
+                if ui.add(save_btn).clicked() {
                     save_clicked = true;
                     keep_open = false;
                 }
-                if ui.button("Cancel").clicked() {
+                let cancel_btn = egui::Button::new("Cancel")
+                    .min_size(Vec2::new(76.0, 28.0))
+                    .rounding(Rounding::same(6.0));
+                if ui.add(cancel_btn).clicked() {
                     keep_open = false;
                 }
             });
@@ -749,17 +1141,51 @@ impl GameManagerApp {
 
 fn apply_dark_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(16, 20, 28);
-    visuals.panel_fill = Color32::from_rgb(11, 14, 20);
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(22, 27, 38);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 38, 54);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 56, 78);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(37, 99, 235);
-    visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
+    visuals.window_fill = Color32::from_rgb(18, 23, 33);
+    visuals.window_rounding = Rounding::same(10.0);
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDER_CARD);
+    visuals.panel_fill = BG_APP;
+    visuals.widgets.noninteractive.bg_fill = BG_CARD;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
+    visuals.widgets.inactive.bg_fill = BG_SURFACE;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.inactive.rounding = Rounding::same(6.0);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(41, 52, 74);
+    visuals.widgets.hovered.rounding = Rounding::same(6.0);
+    visuals.widgets.active.bg_fill = ACCENT_BLUE;
+    visuals.widgets.active.rounding = Rounding::same(6.0);
+    visuals.selection.bg_fill = ACCENT_BLUE;
+    visuals.extreme_bg_color = Color32::from_rgb(14, 18, 26);
     ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.spacing.interact_size.y = 24.0;
+    ctx.set_style(style);
 }
 
-fn pill(ui: &mut egui::Ui, text: &str, dot_color: Color32) {
+fn toolbar_button(label: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(label).size(12.5).color(TEXT_PRIMARY))
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .rounding(Rounding::same(6.0))
+        .min_size(Vec2::new(0.0, 26.0))
+}
+
+fn card_action_button(label: &str, width: f32, height: f32, danger: bool) -> egui::Button<'_> {
+    let fg = if danger {
+        Color32::from_rgb(248, 113, 113)
+    } else {
+        Color32::from_rgb(203, 213, 225)
+    };
+    egui::Button::new(RichText::new(label).size(11.5).color(fg))
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .rounding(Rounding::same(6.0))
+        .min_size(Vec2::new(width, height))
+}
+
+fn pill(ui: &mut egui::Ui, text: &str, dot_color: Color32) -> egui::Response {
     egui::Frame::none()
         .fill(Color32::from_rgb(23, 29, 41))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(40, 50, 68)))
@@ -767,15 +1193,17 @@ fn pill(ui: &mut egui::Ui, text: &str, dot_color: Color32) {
         .inner_margin(egui::Margin::symmetric(10.0, 4.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                 ui.painter().circle_filled(rect.center(), 4.0, dot_color);
                 ui.label(
                     RichText::new(text)
-                        .size(12.0)
+                        .size(11.8)
                         .color(Color32::from_rgb(226, 232, 240)),
                 );
             });
-        });
+        })
+        .response
 }
 
 fn small_badge(ui: &mut egui::Ui, text: &str, bg: Color32) {
@@ -799,14 +1227,31 @@ fn alert_banner(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
         });
 }
 
+fn center_crop_uv(img_size: Vec2, target_size: Vec2) -> Rect {
+    if img_size.x <= 0.0 || img_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
+        return Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+    let img_aspect = img_size.x / img_size.y;
+    let target_aspect = target_size.x / target_size.y;
+    if img_aspect > target_aspect {
+        let frac = target_aspect / img_aspect;
+        let pad = (1.0 - frac) * 0.5;
+        Rect::from_min_max(egui::pos2(pad, 0.0), egui::pos2(1.0 - pad, 1.0))
+    } else {
+        let frac = img_aspect / target_aspect;
+        let pad = (1.0 - frac) * 0.5;
+        Rect::from_min_max(egui::pos2(0.0, pad), egui::pos2(1.0, 1.0 - pad))
+    }
+}
+
 fn banner_color(name: &str) -> Color32 {
     let palette = [
-        Color32::from_rgb(30, 58, 138),
-        Color32::from_rgb(88, 28, 135),
-        Color32::from_rgb(15, 118, 110),
-        Color32::from_rgb(153, 27, 27),
-        Color32::from_rgb(51, 65, 85),
-        Color32::from_rgb(67, 56, 202),
+        Color32::from_rgb(24, 52, 122),
+        Color32::from_rgb(76, 29, 125),
+        Color32::from_rgb(13, 108, 100),
+        Color32::from_rgb(136, 27, 36),
+        Color32::from_rgb(44, 58, 82),
+        Color32::from_rgb(58, 52, 174),
     ];
     let hash: usize = name.bytes().map(|b| b as usize).sum();
     palette[hash % palette.len()]
