@@ -1,3 +1,4 @@
+use crate::icon_extract::extract_best_logo;
 use crate::models::{GameCategory, GameEntry, HardwareStats, LibraryStore};
 use crate::system_ops::{
     create_desktop_shortcut, format_playtime, is_nvidia_forced, launch_and_track, load_store,
@@ -48,6 +49,15 @@ struct EditModal {
     category: GameCategory,
 }
 
+#[derive(Clone)]
+struct CachedLogo {
+    tex: TextureHandle,
+    width: u32,
+    height: u32,
+    tint: Option<Color32>,
+    is_light_bg: bool,
+}
+
 pub struct GameManagerApp {
     store: LibraryStore,
     stats: HardwareStats,
@@ -57,6 +67,7 @@ pub struct GameManagerApp {
     running_ids: HashSet<String>,
     gpu_forced_cache: HashMap<String, bool>,
     cover_textures: HashMap<String, Option<TextureHandle>>,
+    logo_textures: HashMap<String, Option<CachedLogo>>,
     search_query: String,
     filter: FilterTab,
     status_msg: String,
@@ -100,6 +111,7 @@ impl GameManagerApp {
             running_ids: HashSet::new(),
             gpu_forced_cache: HashMap::new(),
             cover_textures: HashMap::new(),
+            logo_textures: HashMap::new(),
             search_query: String::new(),
             filter: FilterTab::All,
             status_msg: "Ready".to_string(),
@@ -142,6 +154,54 @@ impl GameManagerApp {
         });
         self.cover_textures.insert(game.id.clone(), handle.clone());
         handle
+    }
+
+    fn load_game_logo(
+        &mut self,
+        ctx: &egui::Context,
+        game: &GameEntry,
+    ) -> Option<CachedLogo> {
+        if let Some(cached) = self.logo_textures.get(&game.id) {
+            return cached.clone();
+        }
+
+        let mut candidate_paths: Vec<String> = vec![game.exe_path.clone()];
+
+        if let Some(watch) = &game.watch_process_name {
+            let sibling = Path::new(&game.working_dir).join(watch);
+            if sibling.is_file() {
+                candidate_paths.push(sibling.to_string_lossy().to_string());
+            }
+        }
+
+        // For wrapper launchers like "Play Bloodborne.exe", also check "Bloodborne.exe"
+        if let Some(fname) = Path::new(&game.exe_path).file_name().and_then(|n| n.to_str()) {
+            if let Some(stripped) = fname.strip_prefix("Play ") {
+                let sibling = Path::new(&game.working_dir).join(stripped);
+                if sibling.is_file() {
+                    candidate_paths.push(sibling.to_string_lossy().to_string());
+                }
+            }
+        }
+
+        let refs: Vec<&str> = candidate_paths.iter().map(|s| s.as_str()).collect();
+        let cached = extract_best_logo(&refs).map(|logo| {
+            let tex = ctx.load_texture(
+                format!("logo_{}", game.id),
+                logo.image,
+                TextureOptions::LINEAR,
+            );
+            CachedLogo {
+                tex,
+                width: logo.width,
+                height: logo.height,
+                tint: logo.tint,
+                is_light_bg: logo.is_light_bg,
+            }
+        });
+
+        self.logo_textures.insert(game.id.clone(), cached.clone());
+        cached
     }
 
     fn launch(&mut self, ctx: &egui::Context, game_id: &str) {
@@ -640,6 +700,11 @@ impl GameManagerApp {
         let gpu_ok = *self.gpu_forced_cache.get(&game.id).unwrap_or(&false);
         let exists = Path::new(&game.exe_path).is_file();
         let cover_tex = self.load_cover_texture(ctx, game);
+        let logo = if cover_tex.is_none() {
+            self.load_game_logo(ctx, game)
+        } else {
+            None
+        };
 
         let margin = 11.0_f32;
         let border = 1.0_f32;
@@ -676,6 +741,7 @@ impl GameManagerApp {
                             egui::Sense::hover(),
                         );
 
+                        let mut light_banner = false;
                         if let Some(tex) = cover_tex {
                             let uv = center_crop_uv(tex.size_vec2(), banner_rect.size());
                             egui::Image::new(&tex)
@@ -697,6 +763,71 @@ impl GameManagerApp {
                                 },
                                 Color32::from_rgba_unmultiplied(0, 0, 0, 120),
                             );
+                        } else if let Some(logo) = logo {
+                            light_banner = logo.is_light_bg;
+                            let bg = logo.tint.unwrap_or_else(|| banner_color(&game.name));
+                            ui.painter()
+                                .rect_filled(banner_rect, Rounding::same(8.0), bg);
+
+                            // Soft bottom scrim for crisp category contrast
+                            let scrim = Rect::from_min_max(
+                                egui::pos2(banner_rect.left(), banner_rect.bottom() - 30.0),
+                                banner_rect.max,
+                            );
+                            ui.painter().rect_filled(
+                                scrim,
+                                Rounding {
+                                    nw: 0.0,
+                                    ne: 0.0,
+                                    sw: 8.0,
+                                    se: 8.0,
+                                },
+                                if light_banner {
+                                    Color32::from_rgba_unmultiplied(15, 23, 42, 34)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(0, 0, 0, 88)
+                                },
+                            );
+
+                            // Subtle inner sheen border
+                            ui.painter().rect_stroke(
+                                banner_rect.shrink(0.5),
+                                Rounding::same(8.0),
+                                Stroke::new(
+                                    1.0_f32,
+                                    if light_banner {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 90)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                                    },
+                                ),
+                            );
+
+                            // Preserve exact icon aspect ratio; cap small icons so they stay crisp
+                            let max_logo_dim = if logo.width.max(logo.height) <= 48 {
+                                60.0
+                            } else {
+                                (banner_rect.height() - 28.0).clamp(64.0, 92.0)
+                            };
+                            let nat_w = logo.width.max(1) as f32;
+                            let nat_h = logo.height.max(1) as f32;
+                            let scale = (max_logo_dim / nat_w).min(max_logo_dim / nat_h);
+                            let draw_size = Vec2::new(nat_w * scale, nat_h * scale);
+                            let center = banner_rect.center() - Vec2::new(0.0, 6.0);
+                            let icon_rect = Rect::from_center_size(center, draw_size);
+
+                            // Subtle soft backing shadow behind non-monochrome icons
+                            if !light_banner {
+                                ui.painter().rect_filled(
+                                    icon_rect.expand(4.0),
+                                    Rounding::same(12.0),
+                                    Color32::from_rgba_unmultiplied(0, 0, 0, 48),
+                                );
+                            }
+
+                            egui::Image::new(&logo.tex)
+                                .rounding(Rounding::same(8.0))
+                                .paint_at(ui, icon_rect);
                         } else {
                             let base = banner_color(&game.name);
                             ui.painter()
@@ -744,7 +875,11 @@ impl GameManagerApp {
                             egui::Align2::LEFT_BOTTOM,
                             game.category.label(),
                             FontId::proportional(11.0),
-                            Color32::from_rgba_unmultiplied(241, 245, 249, 220),
+                            if light_banner {
+                                Color32::from_rgba_unmultiplied(15, 23, 42, 225)
+                            } else {
+                                Color32::from_rgba_unmultiplied(241, 245, 249, 220)
+                            },
                         );
 
                         // Running indicator pinned top-right inside banner
@@ -1107,6 +1242,7 @@ impl GameManagerApp {
                     g.config_path = cfg;
                     g.category = modal.category.clone();
                 }
+                self.logo_textures.remove(id);
                 self.set_status(format!("Updated {}", modal.name));
             } else {
                 let id = format!("custom_{}", now_unix_secs());
