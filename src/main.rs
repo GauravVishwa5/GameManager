@@ -9,12 +9,28 @@ mod ui;
 use eframe::egui;
 use ui::GameManagerApp;
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/game_hub.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Game Hub — GTX 1650 Launcher")
+        .with_inner_size([1120.0, 740.0])
+        .with_min_inner_size([640.0, 480.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Game Hub — GTX 1650 Launcher")
-            .with_inner_size([1120.0, 740.0])
-            .with_min_inner_size([640.0, 480.0]),
+        viewport,
         ..Default::default()
     };
 

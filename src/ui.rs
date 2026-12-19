@@ -72,6 +72,7 @@ pub struct GameManagerApp {
     gpu_forced_cache: HashMap<String, bool>,
     cover_textures: HashMap<String, Option<TextureHandle>>,
     logo_textures: HashMap<String, Option<CachedLogo>>,
+    app_logo: Option<TextureHandle>,
     search_query: String,
     filter: FilterTab,
     status_msg: String,
@@ -107,6 +108,16 @@ impl GameManagerApp {
 
         let (tx_game_done, rx_game_done) = mpsc::channel();
 
+        let app_logo = image::load_from_memory(include_bytes!("../assets/game_hub.png"))
+            .ok()
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let ci = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                cc.egui_ctx
+                    .load_texture("app_logo", ci, TextureOptions::LINEAR)
+            });
+
         let mut app = Self {
             store,
             stats: HardwareStats::default(),
@@ -117,6 +128,7 @@ impl GameManagerApp {
             gpu_forced_cache: HashMap::new(),
             cover_textures: HashMap::new(),
             logo_textures: HashMap::new(),
+            app_logo,
             search_query: String::new(),
             filter: FilterTab::All,
             status_msg: "Ready".to_string(),
@@ -405,11 +417,20 @@ impl eframe::App for GameManagerApp {
                     }
                 });
 
+                let app_logo_tex = self.app_logo.clone();
                 let brand = |ui: &mut egui::Ui| {
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(10.0, 22.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 4.5, ACCENT_BLUE);
+                    if let Some(tex) = &app_logo_tex {
+                        ui.add(
+                            egui::Image::new(tex)
+                                .fit_to_exact_size(Vec2::splat(24.0))
+                                .rounding(Rounding::same(6.0)),
+                        );
+                    } else {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(10.0, 22.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 4.5, ACCENT_BLUE);
+                    }
                     ui.label(
                         RichText::new("GAME HUB")
                             .font(FontId::proportional(18.5))
