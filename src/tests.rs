@@ -220,3 +220,12 @@ fn test_config_backup_and_restore_roundtrip() {
     let _ = fs::remove_file(&cfg);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_firewall_rule_prefix_and_targets() {
+    use crate::firewall::{rule_prefix_for_game, target_exes_for_game};
+    assert_eq!(rule_prefix_for_game("far cry:5/id"), "GameHub_Block_far_cry_5_id");
+    let g = sample_game("g1", "Test", r"D:\NonExistent\Launcher.exe", 0, None);
+    let targets = target_exes_for_game(&g);
+    assert_eq!(targets, vec![r"D:\NonExistent\Launcher.exe"]);
+}

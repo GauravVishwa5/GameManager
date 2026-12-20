@@ -2,6 +2,7 @@
 
 mod config_manager;
 mod crash_monitor;
+mod firewall;
 mod hardware;
 mod icon_extract;
 mod library;

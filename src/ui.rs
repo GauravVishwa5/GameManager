@@ -4,6 +4,7 @@ use crate::config_manager::{
     profiles::{apply_config_profile, list_config_profiles, save_config_profile, SavedConfigProfile},
 };
 use crate::crash_monitor::{scan_windows_crash_events, troubleshooting_tips_for_crash};
+use crate::firewall::{is_internet_blocked, set_internet_blocked};
 use crate::hardware::{fmt_opt_f32, fmt_opt_u32, HardwareHistory, HardwareMonitor};
 use crate::icon_extract::extract_best_logo;
 use crate::library::{
@@ -161,8 +162,10 @@ pub struct GameManagerApp {
     tx_game_done: Sender<SessionCompletedEvent>,
     rx_storage: Option<Receiver<Vec<GameStorageItem>>>,
     rx_discovery: Option<Receiver<(Vec<GameEntry>, String)>>,
+    rx_firewall: Option<Receiver<(String, bool, Result<String, String>)>>,
     running_ids: HashSet<String>,
     gpu_forced_cache: HashMap<String, bool>,
+    net_blocked_cache: HashMap<String, bool>,
     cover_textures: HashMap<String, Option<TextureHandle>>,
     logo_textures: HashMap<String, Option<CachedLogo>>,
     app_logo: Option<TextureHandle>,
@@ -279,8 +282,10 @@ impl GameManagerApp {
             tx_game_done,
             rx_storage: None,
             rx_discovery: None,
+            rx_firewall: None,
             running_ids: HashSet::new(),
             gpu_forced_cache: HashMap::new(),
+            net_blocked_cache: HashMap::new(),
             cover_textures: HashMap::new(),
             logo_textures: HashMap::new(),
             app_logo,
@@ -356,11 +361,33 @@ impl GameManagerApp {
 
     fn refresh_gpu_cache(&mut self) {
         self.gpu_forced_cache.clear();
+        self.net_blocked_cache.clear();
         for g in &self.store.games {
             self.gpu_forced_cache
                 .insert(g.id.clone(), is_nvidia_forced(&g.exe_path));
+            self.net_blocked_cache
+                .insert(g.id.clone(), is_internet_blocked(&g.id));
         }
         self.last_gpu_check = Instant::now();
+    }
+
+    fn toggle_game_internet(&mut self, game: GameEntry, block: bool) {
+        if self.rx_firewall.is_some() {
+            self.set_status("Waiting for previous firewall prompt to finish...");
+            return;
+        }
+        let game_id = game.id.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx_firewall = Some(rx);
+        self.set_status(if block {
+            format!("Approve UAC prompt to block internet for {}...", game.name)
+        } else {
+            format!("Approve UAC prompt to allow internet for {}...", game.name)
+        });
+        std::thread::spawn(move || {
+            let res = set_internet_blocked(&game, block);
+            let _ = tx.send((game_id, block, res));
+        });
     }
 
     fn refresh_diagnostics(&mut self, focus_game_id: Option<&str>) {
@@ -650,6 +677,20 @@ impl eframe::App for GameManagerApp {
                     "Storage analysis complete ({} games)",
                     self.storage_cache.len()
                 ));
+            }
+        }
+
+        // Drain async firewall update
+        if let Some(rx) = &self.rx_firewall {
+            if let Ok((game_id, blocked, res)) = rx.try_recv() {
+                self.rx_firewall = None;
+                match res {
+                    Ok(msg) => {
+                        self.net_blocked_cache.insert(game_id, blocked);
+                        self.set_status(msg);
+                    }
+                    Err(e) => self.set_error(e),
+                }
             }
         }
 
@@ -1725,6 +1766,31 @@ impl GameManagerApp {
                                 }
                                 if !exists {
                                     small_badge(ui, "Missing", Color32::from_rgb(153, 27, 27));
+                                }
+                                let net_blocked =
+                                    *self.net_blocked_cache.get(&game.id).unwrap_or(&false);
+                                let net_btn = egui::Button::new(
+                                    RichText::new(if net_blocked { "Net: OFF" } else { "Net: ON" })
+                                        .size(10.5)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(if net_blocked {
+                                    Color32::from_rgb(153, 27, 27)
+                                } else {
+                                    Color32::from_rgb(30, 58, 95)
+                                })
+                                .rounding(Rounding::same(5.0))
+                                .min_size(Vec2::new(0.0, 19.0));
+                                if ui
+                                    .add(net_btn)
+                                    .on_hover_text(if net_blocked {
+                                        "Internet blocked via Windows Firewall — click to allow (UAC prompt)"
+                                    } else {
+                                        "Internet allowed — click to block via Windows Firewall (UAC prompt)"
+                                    })
+                                    .clicked()
+                                {
+                                    self.toggle_game_internet(game.clone(), !net_blocked);
                                 }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
