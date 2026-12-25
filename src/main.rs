@@ -31,10 +31,12 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    let initial_settings = system_ops::load_store().settings;
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Game Hub v0.2.0 — Windows Gaming Companion")
         .with_inner_size([1200.0, 760.0])
-        .with_min_inner_size([720.0, 500.0]);
+        .with_min_inner_size([720.0, 500.0])
+        .with_maximized(initial_settings.open_maximized && !initial_settings.launch_minimized);
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
     }

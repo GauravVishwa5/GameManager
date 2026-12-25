@@ -229,3 +229,17 @@ fn test_firewall_rule_prefix_and_targets() {
     let targets = target_exes_for_game(&g);
     assert_eq!(targets, vec![r"D:\NonExistent\Launcher.exe"]);
 }
+
+#[test]
+fn test_startup_window_defaults_and_compat() {
+    let s = AppSettings::default();
+    assert!(s.open_maximized);
+    assert!(s.hide_and_restore_on_game);
+    assert!(!s.launch_minimized);
+
+    // Older library.json without the new fields should deserialize with new defaults
+    let legacy = r#"{"auto_force_nvidia":true,"minimize_on_launch":false,"scan_dirs":[]}"#;
+    let parsed: AppSettings = serde_json::from_str(legacy).unwrap();
+    assert!(parsed.open_maximized);
+    assert!(parsed.hide_and_restore_on_game);
+}

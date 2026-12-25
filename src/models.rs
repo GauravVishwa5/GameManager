@@ -166,6 +166,10 @@ pub struct AppSettings {
     pub max_backups_per_file: usize,
     #[serde(default)]
     pub launch_minimized: bool,
+    #[serde(default = "default_true")]
+    pub open_maximized: bool,
+    #[serde(default = "default_true")]
+    pub hide_and_restore_on_game: bool,
     #[serde(default)]
     pub auto_scan_on_start: bool,
     #[serde(default)]
@@ -233,6 +237,8 @@ impl Default for AppSettings {
             auto_backup_configs: true,
             max_backups_per_file: default_max_backups(),
             launch_minimized: false,
+            open_maximized: true,
+            hide_and_restore_on_game: true,
             auto_scan_on_start: false,
             active_profile: PerformanceProfileKind::Balanced,
             previous_profile_snapshot: None,

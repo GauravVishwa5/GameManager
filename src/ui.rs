@@ -324,6 +324,9 @@ impl GameManagerApp {
         if app.store.settings.launch_minimized {
             cc.egui_ctx
                 .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        } else if app.store.settings.open_maximized {
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
         app
     }
@@ -525,11 +528,22 @@ impl GameManagerApp {
             return;
         };
         let game = self.store.games[idx].clone();
+        // Relay completion event and immediately wake egui so hidden window auto-reopens fast
+        let (tx_relay, rx_relay) = mpsc::channel();
+        let tx_main = self.tx_game_done.clone();
+        let ctx_wake = ctx.clone();
+        std::thread::spawn(move || {
+            if let Ok(ev) = rx_relay.recv() {
+                let _ = tx_main.send(ev);
+                ctx_wake.request_repaint();
+            }
+        });
+
         match launch_and_track_session(
             game.clone(),
             self.store.settings.auto_force_nvidia,
             Arc::clone(&self.shared_stats),
-            self.tx_game_done.clone(),
+            tx_relay,
         ) {
             Ok(()) => {
                 self.running_ids.insert(game.id.clone());
@@ -540,7 +554,10 @@ impl GameManagerApp {
                 }
                 let _ = save_store(&self.store);
                 self.set_status(format!("Launched {}", game.name));
-                if self.store.settings.minimize_on_launch {
+                if self.store.settings.hide_and_restore_on_game {
+                    // Hide cleanly while keeping background session tracker alive
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                } else if self.store.settings.minimize_on_launch {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
             }
@@ -665,6 +682,19 @@ impl eframe::App for GameManagerApp {
             }
             self.last_session_report = Some(ev.record);
             self.reload_db_caches();
+
+            // Auto-reopen and focus Game Hub when the last running game closes
+            if self.running_ids.is_empty()
+                && (self.store.settings.hide_and_restore_on_game
+                    || self.store.settings.minimize_on_launch)
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                if self.store.settings.open_maximized {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
 
         // Drain async storage scan
@@ -3057,6 +3087,18 @@ impl GameManagerApp {
                         }
                         changed = true;
                     }
+                    changed |= ui
+                        .checkbox(
+                            &mut self.store.settings.open_maximized,
+                            "Open Game Hub maximized (full screen window)",
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut self.store.settings.hide_and_restore_on_game,
+                            "Hide Game Hub when game runs & auto-reopen when game closes",
+                        )
+                        .changed();
                     changed |= ui
                         .checkbox(&mut self.store.settings.auto_force_nvidia, "Auto-force dedicated GPU on launch")
                         .changed();
