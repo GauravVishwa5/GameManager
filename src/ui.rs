@@ -194,6 +194,7 @@ pub struct GameManagerApp {
     new_profile_name: String,
     diff_preview: Option<(String, Vec<(char, String)>)>,
     last_gpu_check: Instant,
+    maximize_frames_left: u8,
 }
 
 impl GameManagerApp {
@@ -314,6 +315,7 @@ impl GameManagerApp {
             new_profile_name: String::new(),
             diff_preview: None,
             last_gpu_check: Instant::now() - Duration::from_secs(60),
+            maximize_frames_left: 0,
         };
         app.refresh_gpu_cache();
         app.refresh_diagnostics(None);
@@ -325,8 +327,9 @@ impl GameManagerApp {
             cc.egui_ctx
                 .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         } else if app.store.settings.open_maximized {
-            cc.egui_ctx
-                .send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            // Re-send Maximized(true) on the first couple of rendered frames so Windows/winit
+            // doesn't revert to inner_size on 125% DPI displays.
+            app.maximize_frames_left = 3;
         }
         app
     }
@@ -633,6 +636,10 @@ impl GameManagerApp {
 
 impl eframe::App for GameManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.maximize_frames_left > 0 {
+            self.maximize_frames_left -= 1;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
         self.handle_shortcuts(ctx);
 
         // Drain hardware telemetry updates
@@ -691,6 +698,7 @@ impl eframe::App for GameManagerApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 if self.store.settings.open_maximized {
+                    self.maximize_frames_left = 2;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
